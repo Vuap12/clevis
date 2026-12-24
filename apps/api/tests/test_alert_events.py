@@ -249,6 +249,59 @@ def test_a_failing_alert_delivery_does_not_stop_the_sweep_or_repeat(db, acme):
     assert notify.call_count == 1
 
 
+def test_an_sla_breach_failure_still_announces_the_tenants_new_critical_alerts(db, acme):
+    org = acme["org"]
+    _alert(db, org, 1)
+    with (
+        patch(
+            "src.services.security_alert_sweep.sla_breach_sweep.announce_breaches",
+            side_effect=RuntimeError("sla boom"),
+        ) as announce_breaches,
+        patch("src.services.security_alert_sweep.notifications.notify_new_critical_alerts") as notify,
+    ):
+        run_security_alert_sweep(db)
+
+    announce_breaches.assert_called_once()
+    notify.assert_called_once()
+    assert [a["number"] for a in notify.call_args.args[3]] == [1]
+    db.execute(text(f"SET app.tenant_id = {int(org.tenant_id)}"))
+    stamped = db.execute(
+        text("SELECT alert_notified_at IS NOT NULL FROM security_alerts WHERE tenant_id = :t"), {"t": org.tenant_id}
+    ).scalar()
+    assert stamped is True  # announced once, not left to repeat next tick
+
+
+def test_an_exception_for_the_first_tenant_still_processes_the_second(db, acme):
+    bad = acme["org"]
+    good = org_repo.get_or_create(db, github_login="globex-alerts")
+    _alert(db, bad, 1)
+    _alert(db, good, 2)
+    from src.services.sweep_lock import try_acquire_sweep_slot as real_acquire
+
+    def acquire(db_, key, tenant_id):
+        if tenant_id == bad.tenant_id:
+            raise RuntimeError("tenant boom")
+        return real_acquire(db_, key, tenant_id)
+
+    with (
+        patch("src.services.security_alert_sweep.try_acquire_sweep_slot", side_effect=acquire),
+        patch("src.services.security_alert_sweep.notifications.notify_new_critical_alerts") as notify,
+    ):
+        run_security_alert_sweep(db)
+
+    notify.assert_called_once()
+    assert notify.call_args.args[1] == good.tenant_id
+    assert notify.call_args.args[2] == "globex-alerts"
+    assert [a["number"] for a in notify.call_args.args[3]] == [2]
+
+    # The failed tenant's alert was not stamped or lost: the next tick announces it.
+    with patch("src.services.security_alert_sweep.notifications.notify_new_critical_alerts") as notify:
+        run_security_alert_sweep(db)
+    notify.assert_called_once()
+    assert notify.call_args.args[2] == "acme"
+    assert [a["number"] for a in notify.call_args.args[3]] == [1]
+
+
 def test_github_derived_names_cannot_inject_chat_markup(db, acme):
     org = acme["org"]
     _dest(db, org, events=("automation_failed", "new_critical_alert"))

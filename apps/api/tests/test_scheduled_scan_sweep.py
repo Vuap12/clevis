@@ -278,6 +278,72 @@ def test_no_transaction_is_open_while_the_scan_runs(db):
     assert open_during == [False]
 
 
+def test_token_minting_that_raises_records_a_failure_and_does_not_abort_the_tick(db):
+    bad, good = _org(db, "ss-iso-token-bad"), _org(db, "ss-iso-token-good")
+
+    def resolve(db_, *, account_login, **kwargs):
+        if account_login == "ss-iso-token-bad":
+            raise RuntimeError("mint failed")
+        return "tok"
+
+    with (
+        patch("src.services.scan_schedule.get_config", return_value="daily"),
+        patch.object(scheduled_scan_sweep, "get_overview", side_effect=lambda owner, **k: _result(owner)) as get_overview,
+        patch.object(scheduled_scan_sweep, "resolve_org_token", side_effect=resolve),
+    ):
+        run_scheduled_scan_sweep(db)
+
+    assert [c.kwargs["owner"] for c in get_overview.call_args_list] == ["ss-iso-token-good"]
+    assert _actions(db, bad) == ["scan.scheduled_failed"]  # recorded, so it backs off instead of retrying every tick
+    assert "scan.scheduled" in _actions(db, good)
+    assert scan_results_repo.latest_with_checks(db, "ss-iso-token-good", good.tenant_id) is not None
+
+
+@pytest.mark.parametrize("where", ["installation", "due"])
+def test_a_raise_in_the_due_check_still_lets_the_second_org_scan(db, where):
+    bad, good = _org(db, f"ss-iso-{where}-bad"), _org(db, f"ss-iso-{where}-good")
+    real_due_since = scheduled_scan_sweep._due_since
+    real_has_installation = scheduled_scan_sweep._has_installation
+
+    def due_since(db_, org_login, tenant_id, cadence, now):
+        if tenant_id == bad.tenant_id:
+            raise RuntimeError("due check boom")
+        return real_due_since(db_, org_login, tenant_id, cadence, now)
+
+    def has_installation(db_, org_id):
+        if org_id == bad.id:
+            raise RuntimeError("installation check boom")
+        return real_has_installation(db_, org_id)
+
+    with patch.object(scheduled_scan_sweep, "_due_since", side_effect=due_since if where == "due" else real_due_since):
+        with patch.object(
+            scheduled_scan_sweep, "_has_installation",
+            side_effect=has_installation if where == "installation" else real_has_installation,
+        ):
+            get_overview, _ = _run(db)
+
+    assert [c.kwargs["owner"] for c in get_overview.call_args_list] == [good.github_login]
+    assert _actions(db, bad) == []  # a candidate-check failure is only logged; nothing was attempted
+    assert "scan.scheduled" in _actions(db, good)
+
+
+def test_a_raise_in_scan_one_still_lets_the_second_org_scan(db):
+    bad, good = _org(db, "ss-iso-scan-bad"), _org(db, "ss-iso-scan-good")
+    real_scan_one = scheduled_scan_sweep._scan_one
+
+    def scan_one(db_, org_id, tenant_id, org_login, cadence, now):
+        if org_id == bad.id:
+            raise RuntimeError("scan boom")
+        return real_scan_one(db_, org_id, tenant_id, org_login, cadence, now)
+
+    with patch.object(scheduled_scan_sweep, "_scan_one", side_effect=scan_one):
+        get_overview, _ = _run(db)
+
+    assert [c.kwargs["owner"] for c in get_overview.call_args_list] == [good.github_login]
+    assert scan_results_repo.latest_with_checks(db, "ss-iso-scan-good", good.tenant_id) is not None
+    assert scan_results_repo.latest_with_checks(db, "ss-iso-scan-bad", bad.tenant_id) is None
+
+
 def test_failure_reason_passes_on_only_safe_error_text():
     from src.services.scheduled_scan_sweep import ScanAllErrored, _failure_reason
     assert _failure_reason(ScanAllErrored("all 6 scored checks errored")) == "all 6 scored checks errored"

@@ -13,7 +13,7 @@ from src.core.db import AuditLog, Job, User, get_db
 from src.repositories import job_repo, org_membership_repo, org_repo
 from src.routers.org_activity import router
 from src.schemas.job import JobOut
-from src.services import job_backoff
+from src.services import job_backoff, job_retry
 from src.services.sweep_lock import has_blocking_job
 from src.services.token_resolution import NoGitHubTokenAvailable
 
@@ -189,6 +189,56 @@ def test_retry_explains_when_no_installation_token_is_available(db, world, monke
     resp = _client(db, world["users"]["admin"]).post(f"/orgs/acme/jobs/{failed}/retry")
 
     assert resp.status_code == 409 and "no installation" in resp.json()["detail"]
+
+
+@pytest.mark.parametrize("job_type", [EVENTS, ALERTS])
+def test_retry_is_refused_while_a_sweep_holds_the_advisory_slot(db, world, token, _engine, job_type):
+    # The guard that stops "Retry now" and a sweep enqueueing twice: the alert
+    # backfill is enqueued by the gap-heal sweep, so both retry under the
+    # repo-events key. Another session holding that slot must refuse the retry.
+    tenant_id = world["acme"].tenant_id
+    failed = _job(db, tenant_id, job_type, status="failed", result="502")
+    before = db.query(Job).count()
+
+    with _engine.connect() as other_conn:
+        other_conn.begin()
+        held = other_conn.execute(
+            text("SELECT pg_try_advisory_xact_lock(hashtext(:job_type), :tenant_id)"),
+            {"job_type": EVENTS, "tenant_id": tenant_id},
+        ).scalar()
+        assert held is True
+
+        resp = _client(db, world["users"]["admin"]).post(f"/orgs/acme/jobs/{failed}/retry")
+
+        other_conn.commit()  # releases the slot
+
+    assert resp.status_code == 409
+    assert "being started right now" in resp.json()["detail"]
+    assert db.query(Job).count() == before  # no job row was created
+
+
+@pytest.mark.parametrize("payload", ["not-json{", '{"account_type": 123}', '{"account_type": null}'])
+def test_retry_of_a_job_with_an_unreadable_payload_defaults_to_organization(db, world, token, payload):
+    tenant_id = world["acme"].tenant_id
+    failed = _job(db, tenant_id, status="failed", result="502")
+    db.query(Job).filter(Job.id == failed).update({"payload": payload})
+    db.commit()
+
+    resp = _client(db, world["users"]["admin"]).post(f"/orgs/acme/jobs/{failed}/retry")
+
+    assert resp.status_code == 201
+    new_payload = json.loads(db.get(Job, resp.json()["id"]).payload)
+    assert new_payload["account_type"] == "Organization"
+    assert new_payload["account_login"] == "acme" and new_payload["tenant_id"] == tenant_id
+
+
+def test_pause_window_is_the_sweeps_own_stale_window_per_job_type(monkeypatch):
+    monkeypatch.setattr("src.services.job_retry.gap_heal_sweep._read_stale_hours", lambda: 6)
+    monkeypatch.setattr("src.services.job_retry.membership_reconcile_sweep._read_stale_hours", lambda: 24)
+
+    assert job_retry.pause_window(EVENTS) == timedelta(hours=6)
+    assert job_retry.pause_window(RECONCILE) == timedelta(hours=24)
+    assert job_retry.pause_window(ALERTS) == timedelta(hours=24)
 
 
 def test_retry_is_for_org_admins_and_their_own_jobs_only(db, world, token):

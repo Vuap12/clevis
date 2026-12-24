@@ -103,6 +103,14 @@ def test_the_database_at_the_code_head_is_ok_and_a_stale_one_fails():
     assert check.status == "fail" and "0001_old" in check.summary and "alembic upgrade head" in check.hint
 
 
+def test_the_migrations_check_reads_the_real_alembic_version_table(db):
+    # As clevis_api in CI this is the #2222 read: it needs the SELECT grant, not a stand-in.
+    if db.execute(text("SELECT to_regclass('public.alembic_version')")).scalar() is None:
+        pytest.skip("alembic_version not migrated in this database")
+    check = diagnostics._migrations(db)
+    assert check.status in {"ok", "fail"}  # never "unknown" from a refused read
+
+
 def test_a_refused_migration_read_is_unknown_and_leaves_the_session_usable(db):
     with patch("src.services.diagnostics.text", return_value=text("SELECT version_num FROM no_such_table_1410")):
         check = diagnostics._migrations(db)

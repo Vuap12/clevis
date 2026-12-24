@@ -192,6 +192,90 @@ def test_workflow_runs_flag_truncation_when_page_cap_is_hit():
     assert truncated is True
 
 
+def test_compute_returns_both_sections_and_their_truncated_flags():
+    client = FakeClient(
+        pulls=[_pr(1, created_hours_ago=48, merged_hours_ago=24)],
+        reviews={1: [{"user": {"login": "rev"}, "submitted_at": _ago(hours=44)}]},
+        runs=[_run(1, "CI", "aaa", "success", 10, 120)],
+    )
+
+    out = flow_metrics.compute(client, "acme", "api", now=NOW)
+
+    assert out["repository"] == "acme/api"
+    assert out["window_days"] == flow_metrics.WINDOW_DAYS
+    assert out["prs"]["merged_count"] == 1
+    assert out["prs"]["median_cycle_hours"] == 24.0
+    assert out["prs"]["median_first_review_hours"] == 4.0
+    assert out["prs_truncated"] is False
+    assert [w["name"] for w in out["workflows"]] == ["CI"]
+    assert out["workflows"][0]["runs"] == 1
+    assert out["workflows_truncated"] is False
+
+
+def test_compute_propagates_truncation_from_both_page_caps():
+    full_pulls = [_pr(i, 10, 5) for i in range(100)]
+    full_runs = [_run(i, "CI", f"s{i}", "success", 1, 10) for i in range(100)]
+
+    class Always(FakeClient):
+        def request(self, method, path, params=None):
+            if path.endswith("/actions/runs"):
+                return {"workflow_runs": full_runs}
+            if path.endswith("/reviews"):
+                return []
+            return full_pulls
+
+    out = flow_metrics.compute(Always(), "acme", "api", now=NOW)
+
+    assert out["prs_truncated"] is True
+    assert out["workflows_truncated"] is True
+    assert out["prs"]["merged_count"] == 300
+
+
+def test_a_non_list_reviews_response_is_unknown_not_no_review():
+    # GitHub error bodies are objects, not lists: that PR's review state is
+    # unknown, so it must not be counted as merged without a review.
+    client = FakeClient(
+        pulls=[_pr(1, 10, 5), _pr(2, 10, 5)],
+        reviews={1: {"message": "Not Found"}, 2: []},
+    )
+
+    out, _ = flow_metrics.pr_metrics(client, "acme", "api", NOW - timedelta(days=30))
+
+    assert out["review_lookup_failed"] == 1
+    assert out["merged_without_review"] == 1  # only PR 2, whose reviews really were empty
+    assert out["median_first_review_hours"] is None
+
+
+def test_bad_timestamps_do_not_raise_and_are_treated_as_unknown():
+    bad_created = {**_pr(1, 10, 5), "created_at": "not-a-timestamp"}
+    bad_merged = {**_pr(3, 10, 5), "merged_at": "garbage"}
+    client = FakeClient(
+        pulls=[bad_created, _pr(2, 10, 5), bad_merged],
+        reviews={
+            1: [{"user": {"login": "rev"}, "submitted_at": _ago(hours=8)}],
+            2: [{"user": {"login": "rev"}, "submitted_at": "also-garbage"}],
+        },
+    )
+
+    out, _ = flow_metrics.pr_metrics(client, "acme", "api", NOW - timedelta(days=30))
+
+    assert out["merged_count"] == 2  # the unparseable merged_at cannot be placed in the window
+    assert out["median_cycle_hours"] == 5.0  # only PR 2 has both ends of the cycle
+    assert out["review_lookup_failed"] == 1  # PR 1: no creation time, so review latency is unknown
+    assert out["merged_without_review"] == 1  # PR 2: its only review time is unusable
+    assert out["median_first_review_hours"] is None
+
+
+def test_a_workflow_run_with_a_bad_timestamp_still_counts_without_a_duration():
+    run = {**_run(1, "CI", "aaa", "success", 10, 120), "run_started_at": "garbage"}
+
+    workflows, _ = flow_metrics.workflow_metrics(FakeClient(runs=[run]), "acme", "api", NOW - timedelta(days=30))
+
+    assert workflows[0]["runs"] == 1
+    assert workflows[0]["failure_rate"] == 0.0
+    assert workflows[0]["avg_duration_seconds"] is None
+
+
 # --- endpoint ---
 
 _ADMIN = UserOut(id=1, email="flow-admin@example.com", name=None, is_workspace_admin=False)
